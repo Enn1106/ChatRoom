@@ -9,6 +9,7 @@ public static class Cmd
     public const string Register = "REGISTER";
     public const string Login = "LOGIN";
     public const string Logout = "LOGOUT";
+    public const string Pm = "PM";
     public const string Ping = "PING";
     public const string Msg = "MSG";
     public const string Join = "JOIN";

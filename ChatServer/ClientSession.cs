@@ -174,6 +174,7 @@ public sealed class ClientSession
                 Close();
                 break;
             case Cmd.Msg: await HandleMessageAsync(a); break;
+            case Cmd.Pm: await HandlePrivateMessageAsync(a); break;
             case Cmd.Join: await HandleJoinAsync(a); break;
             case Cmd.Leave: await HandleLeaveAsync(a); break;
             case Cmd.Rooms: await SendAsync(Cmd.Rooms, string.Join(",", _hub.RoomNames())); break;
@@ -282,6 +283,57 @@ public sealed class ClientSession
 
         await _db.AddMessageAsync(room.Name, UserId, text);
         await _hub.BroadcastAsync(room, Protocol.Build(Cmd.Msg, room.Name, Username!, DateTime.Now.ToString("HH:mm:ss"), text));
+    }
+
+    private async Task HandlePrivateMessageAsync(string[] a)
+    {
+        if (a.Length < 2)
+        {
+            await SendErrorAsync(ErrorCodes.BadFormat, "Dùng: PM|người_nhận|nội_dung");
+            return;
+        }
+
+        var recipientName = a[0].Trim();
+        var text = a[1].Trim();
+
+        if (recipientName.Length == 0 || text.Length == 0)
+        {
+            await SendErrorAsync(ErrorCodes.BadFormat, "Người nhận và nội dung không được để trống");
+            return;
+        }
+
+        if (text.Length > 1000)
+        {
+            await SendErrorAsync(ErrorCodes.BadFormat, "Tin nhắn tối đa 1000 ký tự");
+            return;
+        }
+
+        if (MutedUntilUtc is { } until && until > DateTime.UtcNow)
+        {
+            await SendErrorAsync(ErrorCodes.Muted, "Bạn đang bị mute");
+            return;
+        }
+
+        var recipient = _hub.FindOnline(recipientName);
+        if (recipient == null)
+        {
+            await SendErrorAsync(ErrorCodes.UserNotFound, "Người nhận đang offline hoặc không tồn tại");
+            return;
+        }
+
+        var line = Protocol.Build(
+            Cmd.Pm,
+            Username!,
+            recipient.Username!,
+            DateTime.Now.ToString("HH:mm:ss"),
+            text);
+
+        await SendLineAsync(line);
+
+        if (!ReferenceEquals(recipient, this))
+        {
+            await recipient.SendLineAsync(line);
+        }
     }
 
     private async Task HandleJoinAsync(string[] a)
