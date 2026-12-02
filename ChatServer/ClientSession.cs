@@ -173,6 +173,7 @@ public sealed class ClientSession
                 await SendOkAsync(Cmd.Logout);
                 Close();
                 break;
+            case Cmd.chPass: await HandleChangePasswordAsync(a); break;
             case Cmd.Msg: await HandleMessageAsync(a); break;
             case Cmd.Pm: await HandlePrivateMessageAsync(a); break;
             case Cmd.Join: await HandleJoinAsync(a); break;
@@ -259,6 +260,63 @@ public sealed class ClientSession
 
         var general = _hub.GetRoom(ServerConfig.DefaultRoom);
         if (general != null) await _hub.JoinRoomAsync(this, general);
+    }
+
+    private async Task HandleChangePasswordAsync(string[] a)
+    {
+        if (a.Length < 2)
+        {
+            await SendErrorAsync(
+                ErrorCodes.BadFormat,
+                "Dùng: CHPASS|mật_khẩu_cũ|mật_khẩu_mới");
+            return;
+        }
+
+        var currentPassword = a[0];
+        var newPassword = a[1];
+
+        if (newPassword.Length < 4)
+        {
+            await SendErrorAsync(
+                ErrorCodes.BadFormat,
+                "Mật khẩu mới tối thiểu 4 ký tự");
+            return;
+        }
+
+        var user = await _db.GetUserAsync(Username!);
+        if (user == null)
+        {
+            await SendErrorAsync(
+                ErrorCodes.NotLoggedIn,
+                "Không tìm thấy tài khoản đang đăng nhập");
+            return;
+        }
+
+        var currentPasswordIsCorrect = await Task.Run(
+            () => BCrypt.Net.BCrypt.Verify(currentPassword, user.PasswordHash));
+
+        if (!currentPasswordIsCorrect)
+        {
+            await SendErrorAsync(
+                ErrorCodes.BadCredentials,
+                "Mật khẩu hiện tại không đúng");
+            return;
+        }
+
+        var newPasswordHash = await Task.Run(
+            () => BCrypt.Net.BCrypt.HashPassword(newPassword));
+
+        var updated = await _db.UpdatePasswordHashAsync(UserId, newPasswordHash);
+        if (!updated)
+        {
+            await SendErrorAsync(
+                ErrorCodes.ServerError,
+                "Không cập nhật được mật khẩu");
+            return;
+        }
+
+        Log.Info($"{Username} đã đổi mật khẩu");
+        await SendOkAsync(Cmd.chPass);
     }
 
     // --- Chat, phòng ---
