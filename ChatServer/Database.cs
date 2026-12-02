@@ -61,8 +61,7 @@ public sealed class Database
             cmd.Parameters.AddWithValue("@h", hash);
             cmd.Parameters.AddWithValue("@t", DateTime.UtcNow);
             await cmd.ExecuteNonQueryAsync();
-            Log.Warn($"Đã tạo tài khoản admin mặc định: {ServerConfig.DefaultAdminUser} / " +
-                     $"{ServerConfig.DefaultAdminPassword}. Hãy đổi mật khẩu trước khi demo.");
+            Log.Warn($"Đã tạo tài khoản admin mặc định: {ServerConfig.DefaultAdminUser}. Hãy đổi mật khẩu trước khi demo.");
         }
 
         await using (var cmd = new SqlCommand(
@@ -123,7 +122,17 @@ public sealed class Database
 
     public Task SetRoleAsync(int userId, Role role)
         => ExecuteAsync("UPDATE users SET [role] = @v WHERE id = @id", ("@v", role.ToWire()), ("@id", userId));
+    public async Task<bool> UpdatePasswordHashAsync(int userId, string passwordHash)
+    {
+        await using var conn = await OpenAsync();
+        await using var cmd = new SqlCommand(
+            "UPDATE users SET password_hash = @h WHERE id = @id", conn);
 
+        cmd.Parameters.AddWithValue("@h", passwordHash);
+        cmd.Parameters.AddWithValue("@id", userId);
+
+        return await cmd.ExecuteNonQueryAsync() == 1;
+    }
     public Task SetBannedAsync(int userId, bool banned)
         => ExecuteAsync("UPDATE users SET is_banned = @v WHERE id = @id", ("@v", banned), ("@id", userId));
 

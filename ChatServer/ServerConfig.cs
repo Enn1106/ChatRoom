@@ -18,7 +18,7 @@ public sealed class ServerConfig
     /// Dùng tài khoản sa thay cho Windows: bỏ Integrated Security, thêm User Id=sa;Password=...;
     /// </summary>
     public string ConnectionString { get; init; } =
-        @"Server=DESKTOP-KBVODGI\SQLEXPRESS;Database=chatroom;Integrated Security=True;TrustServerCertificate=True;";
+        @"Server=localhost\SQLEXPRESS;Database=chatroom;Integrated Security=True;TrustServerCertificate=True;";
 
     /// <summary>Quét client chết mỗi bao nhiêu giây.</summary>
     public int HeartbeatCheckSeconds { get; init; } = 5;
@@ -28,7 +28,14 @@ public sealed class ServerConfig
 
     public const string DefaultRoom = "General";
     public const string DefaultAdminUser = "admin";
-    public const string DefaultAdminPassword = "admin123";
+    public static string DefaultAdminPassword
+    {
+        get
+        {
+            var value = Environment.GetEnvironmentVariable("CHAT_ADMIN_PASSWORD");
+            return string.IsNullOrWhiteSpace(value) ? "admin123" : value;
+        }
+    }
 
     public static ServerConfig Load()
     {
