@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Net.Sockets;
 using System.Text;
 using ChatShared;
+using System.Threading.Channels;
 
 namespace ChatServer;
 
@@ -16,6 +17,15 @@ public sealed class ClientSession
     private readonly TcpClient _tcp;
     private readonly StreamReader _reader;
     private readonly StreamWriter _writer;
+    private readonly Channel<string> _outgoing = Channel.CreateBounded<string>(
+    new BoundedChannelOptions(256)
+    {
+        SingleReader = true,
+        SingleWriter = false,
+        FullMode = BoundedChannelFullMode.Wait
+    });
+
+    private Task? _sendLoopTask;
     private readonly SemaphoreSlim _sendLock = new(1, 1);
     private readonly string _endPoint;
     private long _lastSeenTicks = Environment.TickCount64;
@@ -49,11 +59,12 @@ public sealed class ClientSession
     public async Task RunAsync()
     {
         Log.Info($"Kết nối mới: {_endPoint}");
+        _sendLoopTask = SendLoopAsync();
         try
         {
             while (true)
             {
-                var line = await _reader.ReadLineAsync();
+                var line = await ReadLineLimitedAsync(Protocol.MaxLineLength);
                 if (line == null) break; // client đóng kết nối
 
                 Interlocked.Exchange(ref _lastSeenTicks, Environment.TickCount64);
@@ -87,9 +98,47 @@ public sealed class ClientSession
         }
     }
 
+    private async Task<string?> ReadLineLimitedAsync(int maxLength)
+    {
+        var line = new StringBuilder(Math.Min(maxLength + 1, 256));
+        var oneChar = new char[1];
+
+        while (true)
+        {
+            var read = await _reader.ReadAsync(oneChar.AsMemory());
+
+            if (read == 0)
+            {
+                if (line.Length == 0)
+                    return null;
+
+                if (line.Length > 0 && line[^1] == '\r')
+                    line.Length--;
+
+                return line.ToString();
+            }
+
+            var ch = oneChar[0];
+
+            if (ch == '\n')
+            {
+                if (line.Length > 0 && line[^1] == '\r')
+                    line.Length--;
+
+                return line.ToString();
+            }
+
+            // Chỉ giữ tối đa maxLength + 1 ký tự;
+            // phần còn lại được đọc bỏ đến hết dòng.
+            if (line.Length < maxLength + 1)
+                line.Append(ch);
+        }
+    }
     private async Task CleanupAsync()
     {
         Close();
+        if (_sendLoopTask != null)
+            await _sendLoopTask;
         _hub.RemoveConnection(this);
 
         if (Username != null)
@@ -108,6 +157,33 @@ public sealed class ClientSession
     public void Close()
     {
         if (Interlocked.Exchange(ref _closed, 1) == 1) return;
+        _outgoing.Writer.TryComplete();
+        try
+        {
+            _tcp.Close();
+        }
+        catch
+        {
+        }
+    }
+
+    public async Task CloseAfterSendingAsync()
+    {
+        if (Interlocked.Exchange(ref _closed, 1) == 1)
+            return;
+
+        _outgoing.Writer.TryComplete();
+
+        try
+        {
+            if (_sendLoopTask != null)
+                await _sendLoopTask.WaitAsync(TimeSpan.FromSeconds(2));
+        }
+        catch (TimeoutException)
+        {
+            Log.Warn($"Hết thời gian chờ gửi dữ liệu tới {Describe()}.");
+        }
+
         try
         {
             _tcp.Close();
@@ -118,24 +194,43 @@ public sealed class ClientSession
     }
 
     // ---------- Gửi ----------
+    private async Task SendLoopAsync()
+    {
+        try
+        {
+            await foreach (var line in _outgoing.Reader.ReadAllAsync())
+            {
+                await _writer.WriteLineAsync(line);
+            }
+        }
+        catch (IOException)
+        {
+            Close();
+        }
+        catch (ObjectDisposedException)
+        {
+            Close();
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"Lỗi gửi dữ liệu tới {Describe()}: {ex.Message}");
+            Close();
+        }
+    }
 
     /// <summary>Gửi một dòng. Lỗi mạng thì đóng kết nối, không ném ngoại lệ.</summary>
     public async Task SendLineAsync(string line)
     {
-        if (Volatile.Read(ref _closed) == 1) return;
-        // Nhiều task (phát tin từ client khác, heartbeat...) có thể gửi cùng lúc tới socket này, nên phải khóa.
-        await _sendLock.WaitAsync();
+        if (Volatile.Read(ref _closed) == 1)
+            return;
+
         try
         {
-            await _writer.WriteLineAsync(line);
+            await _outgoing.Writer.WriteAsync(line);
         }
-        catch
+        catch (ChannelClosedException)
         {
-            Close();
-        }
-        finally
-        {
-            _sendLock.Release();
+            // Kết nối đang đóng nên không nhận thêm dòng gửi.
         }
     }
 
@@ -172,7 +267,7 @@ public sealed class ClientSession
         {
             case Cmd.Logout:
                 await SendOkAsync(Cmd.Logout);
-                Close();
+                await CloseAfterSendingAsync();
                 break;
             case Cmd.chPass: await HandleChangePasswordAsync(a); break;
             case Cmd.Msg: await HandleMessageAsync(a); break;
@@ -276,7 +371,10 @@ public sealed class ClientSession
 
         if (!_hub.TryAddOnline(this))
         {
-            Username = null; // trả về trạng thái chưa đăng nhập
+            UserId = 0;
+            Username = null;
+            Role = Role.User;
+            MutedUntilUtc = null; // trả về trạng thái chưa đăng nhập
             await SendErrorAsync(ErrorCodes.AlreadyOnline, "Tài khoản đang đăng nhập ở nơi khác");
             return;
         }
@@ -577,7 +675,7 @@ public sealed class ClientSession
         Log.Info($"{Username} kick {target.Username}: {reason}");
         await _hub.AnnounceInRoomsOfAsync(session, $"{target.Username} bị {Username} đuổi khỏi server");
         await session.SendLineAsync(Protocol.Build(Cmd.Kicked, reason));
-        session.Close();
+        await session.CloseAfterSendingAsync();
         await SendOkAsync(Cmd.Kick, target.Username);
     }
 
@@ -633,7 +731,7 @@ public sealed class ClientSession
             {
                 await _hub.AnnounceInRoomsOfAsync(session, $"{target.Username} bị khóa tài khoản");
                 await session.SendLineAsync(Protocol.Build(Cmd.Kicked, "Tài khoản của bạn đã bị khóa"));
-                session.Close();
+                await session.CloseAfterSendingAsync();
             }
         }
         await SendOkAsync(ban ? Cmd.Ban : Cmd.Unban, target.Username);
