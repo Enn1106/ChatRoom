@@ -742,13 +742,19 @@ public sealed class ClientSession
         if (!await RequireRoleAsync(Role.Admin)) return;
         if (a.Length < 2 || !RoleExtensions.TryParseRole(a[1], out var newRole))
         {
-            await SendErrorAsync(ErrorCodes.BadFormat, "Dùng: SETROLE|user|user hoặc moderator hoặc admin");
+            await SendErrorAsync(ErrorCodes.BadFormat, "Dùng: SETROLE|user|user hoặc moderator");
+            return;
+        }
+        if (newRole == Role.Admin)
+        {
+            await SendErrorAsync(
+                ErrorCodes.NoPermission,
+                "Không thể cấp quyền admin bằng lệnh này");
             return;
         }
 
-        var target = await _db.GetUserAsync(a[0].Trim());
-        if (target == null) { await SendErrorAsync(ErrorCodes.UserNotFound, "Không tìm thấy người dùng"); return; }
-        if (target.Id == UserId) { await SendErrorAsync(ErrorCodes.NoPermission, "Không thể tự đổi vai trò của mình"); return; }
+        var target = await GetManageableTargetAsync(a[0]);
+        if (target == null) return;
 
         await _db.SetRoleAsync(target.Id, newRole);
         Log.Info($"{Username} đặt vai trò của {target.Username} thành {newRole.ToWire()}");
