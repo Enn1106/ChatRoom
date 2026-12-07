@@ -1,4 +1,5 @@
 using ChatShared;
+using System.Data;
 using Microsoft.Data.SqlClient;
 
 namespace ChatServer;
@@ -9,9 +10,10 @@ public sealed record UserRecord(
     string PasswordHash,
     Role Role,
     bool IsBanned,
+    DateTime? BannedUntilUtc,
     DateTime? MutedUntilUtc);
 
-public sealed record HistoryLine(DateTime SentAtLocal, string Username, string Content);
+public sealed record HistoryLine(long MessageId, DateTime SentAtLocal, string Username, string Content);
 
 /// <summary>
 /// Toàn bộ câu lệnh SQL của server nằm ở đây (SQL Server, thư viện Microsoft.Data.SqlClient).
@@ -100,16 +102,20 @@ public sealed class Database
     {
         await using var conn = await OpenAsync();
         await using var cmd = new SqlCommand(
-            "SELECT id, username, password_hash, [role], is_banned, muted_until FROM users WHERE username = @u", conn);
+            "SELECT id, username, password_hash, [role], is_banned, banned_until, muted_until " +
+            "FROM users WHERE username = @u", conn);
         cmd.Parameters.AddWithValue("@u", username);
         await using var reader = await cmd.ExecuteReaderAsync();
         if (!await reader.ReadAsync()) return null;
 
         // SqlDataReader chỉ đọc theo số thứ tự cột, đúng theo thứ tự trong câu SELECT ở trên.
         RoleExtensions.TryParseRole(reader.GetString(3), out var role);
-        DateTime? muted = reader.IsDBNull(5)
+        DateTime? bannedUntil = reader.IsDBNull(5)
             ? null
             : DateTime.SpecifyKind(reader.GetDateTime(5), DateTimeKind.Utc);
+        DateTime? muted = reader.IsDBNull(6)
+            ? null
+            : DateTime.SpecifyKind(reader.GetDateTime(6), DateTimeKind.Utc);
 
         return new UserRecord(
             reader.GetInt32(0),
@@ -117,6 +123,7 @@ public sealed class Database
             reader.GetString(2),
             role,
             reader.GetBoolean(4),
+            bannedUntil,
             muted);
     }
 
@@ -134,12 +141,45 @@ public sealed class Database
         return await cmd.ExecuteNonQueryAsync() == 1;
     }
     public Task SetBannedAsync(int userId, bool banned)
-        => ExecuteAsync("UPDATE users SET is_banned = @v WHERE id = @id", ("@v", banned), ("@id", userId));
+        => ExecuteAsync("UPDATE users SET is_banned = @v, banned_until = NULL WHERE id = @id",
+            ("@v", banned), ("@id", userId));
+
+    /// <summary>Sets a temporary ban that expires at the supplied UTC time.</summary>
+    public Task SetBannedUntilAsync(int userId, DateTime untilUtc)
+        => ExecuteAsync("UPDATE users SET is_banned = 1, banned_until = @until WHERE id = @id",
+            ("@until", untilUtc), ("@id", userId));
 
     /// <summary>Truyền null để bỏ mute.</summary>
     public Task SetMutedUntilAsync(int userId, DateTime? untilUtc)
         => ExecuteAsync("UPDATE users SET muted_until = @v WHERE id = @id",
             ("@v", (object?)untilUtc ?? DBNull.Value), ("@id", userId));
+
+    /// <summary>Records a successful moderation action. User names are stored as snapshots for audit history.</summary>
+    public async Task WriteAuditLogAsync(
+        int actorUserId,
+        string actorUsername,
+        string action,
+        int? targetUserId,
+        string? targetUsername,
+        string? details)
+    {
+        if (details?.Length > 500)
+            details = details[..500];
+
+        await using var conn = await OpenAsync();
+        await using var cmd = new SqlCommand(
+            "INSERT INTO audit_log " +
+            "(actor_user_id, actor_username, action, target_user_id, target_username, details, created_at) " +
+            "VALUES (@actorId, @actorName, @action, @targetId, @targetName, @details, @createdAt)", conn);
+        cmd.Parameters.AddWithValue("@actorId", actorUserId);
+        cmd.Parameters.AddWithValue("@actorName", actorUsername);
+        cmd.Parameters.AddWithValue("@action", action);
+        cmd.Parameters.AddWithValue("@targetId", (object?)targetUserId ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("@targetName", (object?)targetUsername ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("@details", (object?)details ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("@createdAt", DateTime.UtcNow);
+        await cmd.ExecuteNonQueryAsync();
+    }
 
     // ---------- Phòng ----------
 
@@ -185,23 +225,42 @@ public sealed class Database
             "SELECT id, @u, @c, @t FROM rooms WHERE name = @r",
             ("@u", userId), ("@c", content), ("@t", DateTime.UtcNow), ("@r", roomName));
 
-    /// <summary>Lấy tối đa count tin gần nhất của phòng, xếp từ cũ đến mới.</summary>
-    public async Task<List<HistoryLine>> GetHistoryAsync(string roomName, int count)
+    /// <summary>Deletes one message by its id. Authorization belongs in the server command handler.</summary>
+    public async Task<bool> DeleteMessageAsync(long messageId)
     {
+        await using var conn = await OpenAsync();
+        await using var cmd = new SqlCommand("DELETE FROM messages WHERE id = @id", conn);
+        cmd.Parameters.AddWithValue("@id", messageId);
+        return await cmd.ExecuteNonQueryAsync() == 1;
+    }
+
+    /// <summary>Gets the newest page of history, ordered from oldest to newest for display.</summary>
+    public async Task<List<HistoryLine>> GetHistoryAsync(string roomName, int count)
+        => await GetHistoryPageAsync(roomName, count, beforeMessageId: null);
+
+    /// <summary>
+    /// Gets one page of history older than beforeMessageId. Pass null for the newest page;
+    /// pass the first message id from the previous page to continue toward older messages.
+    /// Results are ordered from oldest to newest for display.
+    /// </summary>
+    public async Task<List<HistoryLine>> GetHistoryPageAsync(string roomName, int count, long? beforeMessageId)
+    {
+        count = Math.Clamp(count, 1, 200);
         var result = new List<HistoryLine>();
         await using var conn = await OpenAsync();
         await using var cmd = new SqlCommand(
-            "SELECT TOP (@n) m.sent_at, u.username, m.content FROM messages m " +
+            "SELECT TOP (@n) m.id, m.sent_at, u.username, m.content FROM messages m " +
             "JOIN rooms r ON r.id = m.room_id " +
             "JOIN users u ON u.id = m.user_id " +
-            "WHERE r.name = @r ORDER BY m.id DESC", conn);
+            "WHERE r.name = @r AND (@before IS NULL OR m.id < @before) ORDER BY m.id DESC", conn);
         cmd.Parameters.AddWithValue("@r", roomName);
         cmd.Parameters.AddWithValue("@n", count);
+        cmd.Parameters.Add("@before", SqlDbType.BigInt).Value = (object?)beforeMessageId ?? DBNull.Value;
         await using var reader = await cmd.ExecuteReaderAsync();
         while (await reader.ReadAsync())
         {
-            var utc = DateTime.SpecifyKind(reader.GetDateTime(0), DateTimeKind.Utc);
-            result.Add(new HistoryLine(utc.ToLocalTime(), reader.GetString(1), reader.GetString(2)));
+            var utc = DateTime.SpecifyKind(reader.GetDateTime(1), DateTimeKind.Utc);
+            result.Add(new HistoryLine(reader.GetInt64(0), utc.ToLocalTime(), reader.GetString(2), reader.GetString(3)));
         }
         result.Reverse();
         return result;

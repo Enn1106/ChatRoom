@@ -236,8 +236,15 @@ public sealed class ClientSession
         }
         if (user.IsBanned)
         {
-            await SendErrorAsync(ErrorCodes.Banned, "Tài khoản đã bị khóa");
-            return;
+            var banIsActive = user.BannedUntilUtc == null || user.BannedUntilUtc > DateTime.UtcNow;
+            if (banIsActive)
+            {
+                await SendErrorAsync(ErrorCodes.Banned, "Tài khoản đã bị khóa");
+                return;
+            }
+
+            // Hết hạn: xóa cờ khóa để trạng thái tài khoản nhất quán trong database.
+            await _db.SetBannedAsync(user.Id, banned: false);
         }
 
         UserId = user.Id;
@@ -412,6 +419,7 @@ public sealed class ClientSession
         if (session == null) { await SendErrorAsync(ErrorCodes.UserNotFound, "Người này đang không online"); return; }
 
         var reason = a.Length >= 2 && a[1].Trim().Length > 0 ? a[1].Trim() : "Vi phạm nội quy";
+        await _db.WriteAuditLogAsync(UserId, Username!, "KICK", target.Id, target.Username, reason);
         Log.Info($"{Username} kick {target.Username}: {reason}");
         await _hub.AnnounceInRoomsOfAsync(session, $"{target.Username} bị {Username} đuổi khỏi server");
         await session.SendLineAsync(Protocol.Build(Cmd.Kicked, reason));
@@ -440,6 +448,11 @@ public sealed class ClientSession
 
         DateTime? until = mute ? DateTime.UtcNow.AddMinutes(minutes) : null;
         await _db.SetMutedUntilAsync(target.Id, until);
+        var auditDetails = mute
+            ? $"minutes={minutes}; untilUtc={until:O}"
+            : "Mute cleared";
+        await _db.WriteAuditLogAsync(UserId, Username!, mute ? "MUTE" : "UNMUTE",
+            target.Id, target.Username, auditDetails);
 
         var session = _hub.FindOnline(target.Username);
         if (session != null)
@@ -456,13 +469,52 @@ public sealed class ClientSession
     private async Task HandleBanAsync(string[] a, bool ban)
     {
         if (!await RequireRoleAsync(Role.Admin)) return;
-        if (a.Length < 1) { await SendErrorAsync(ErrorCodes.BadFormat, ban ? "Dùng: BAN|user" : "Dùng: UNBAN|user"); return; }
+        if (a.Length < 1 || (ban && a.Length > 2) || (!ban && a.Length != 1))
+        {
+            await SendErrorAsync(ErrorCodes.BadFormat,
+                ban ? "Dùng: BAN|user hoặc BAN|user|minutes" : "Dùng: UNBAN|user");
+            return;
+        }
+
+        int? banMinutes = null;
+        if (ban && a.Length == 2)
+        {
+            if (!int.TryParse(a[1], out var parsedMinutes) || parsedMinutes is < 1 or > 43200)
+            {
+                await SendErrorAsync(ErrorCodes.BadFormat, "Thời hạn ban phải từ 1 đến 43200 phút");
+                return;
+            }
+            banMinutes = parsedMinutes;
+        }
 
         var target = await GetManageableTargetAsync(a[0]);
         if (target == null) return;
 
-        await _db.SetBannedAsync(target.Id, ban);
-        Log.Info(ban ? $"{Username} ban {target.Username}" : $"{Username} unban {target.Username}");
+        string? auditDetails = null;
+        if (!ban)
+        {
+            await _db.SetBannedAsync(target.Id, banned: false);
+            auditDetails = "Ban cleared";
+        }
+        else if (banMinutes is int minutes)
+        {
+            var untilUtc = DateTime.UtcNow.AddMinutes(minutes);
+            await _db.SetBannedUntilAsync(target.Id, untilUtc);
+            auditDetails = $"minutes={minutes}; untilUtc={untilUtc:O}";
+        }
+        else
+        {
+            await _db.SetBannedAsync(target.Id, banned: true);
+            auditDetails = "Permanent ban";
+        }
+
+        await _db.WriteAuditLogAsync(UserId, Username!, ban ? "BAN" : "UNBAN",
+            target.Id, target.Username, auditDetails);
+        Log.Info(ban
+            ? banMinutes is int duration
+                ? $"{Username} ban {target.Username} {duration} phút"
+                : $"{Username} ban vĩnh viễn {target.Username}"
+            : $"{Username} unban {target.Username}");
 
         if (ban)
         {
@@ -486,11 +538,12 @@ public sealed class ClientSession
             return;
         }
 
-        var target = await _db.GetUserAsync(a[0].Trim());
-        if (target == null) { await SendErrorAsync(ErrorCodes.UserNotFound, "Không tìm thấy người dùng"); return; }
-        if (target.Id == UserId) { await SendErrorAsync(ErrorCodes.NoPermission, "Không thể tự đổi vai trò của mình"); return; }
+        var target = await GetManageableTargetAsync(a[0]);
+        if (target == null) return;
 
         await _db.SetRoleAsync(target.Id, newRole);
+        await _db.WriteAuditLogAsync(UserId, Username!, "SETROLE", target.Id, target.Username,
+            $"{target.Role.ToWire()} -> {newRole.ToWire()}");
         Log.Info($"{Username} đặt vai trò của {target.Username} thành {newRole.ToWire()}");
 
         var session = _hub.FindOnline(target.Username);
