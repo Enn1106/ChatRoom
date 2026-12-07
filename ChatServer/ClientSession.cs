@@ -57,7 +57,11 @@ public sealed class ClientSession
 
                 Interlocked.Exchange(ref _lastSeenTicks, Environment.TickCount64);
                 if (line.Length == 0) continue;
-                if (line.Length > Protocol.MaxLineLength)
+                // Dòng thường tối đa 4096 ký tự; riêng lệnh IMG (ảnh mã hóa base64) được dài hơn nhiều.
+                var limit = line.StartsWith(Cmd.Img + "|", StringComparison.OrdinalIgnoreCase)
+                    ? Protocol.MaxImageLineLength
+                    : Protocol.MaxLineLength;
+                if (line.Length > limit)
                 {
                     await SendErrorAsync(ErrorCodes.BadFormat, "Dòng lệnh quá dài");
                     continue;
@@ -174,6 +178,7 @@ public sealed class ClientSession
                 Close();
                 break;
             case Cmd.Msg: await HandleMessageAsync(a); break;
+            case Cmd.Img: await HandleImageAsync(a); break;
             case Cmd.Join: await HandleJoinAsync(a); break;
             case Cmd.Leave: await HandleLeaveAsync(a); break;
             case Cmd.Rooms: await SendAsync(Cmd.Rooms, string.Join(",", _hub.RoomNames())); break;
@@ -236,8 +241,15 @@ public sealed class ClientSession
         }
         if (user.IsBanned)
         {
-            await SendErrorAsync(ErrorCodes.Banned, "Tài khoản đã bị khóa");
-            return;
+            var banIsActive = user.BannedUntilUtc == null || user.BannedUntilUtc > DateTime.UtcNow;
+            if (banIsActive)
+            {
+                await SendErrorAsync(ErrorCodes.Banned, "Tài khoản đã bị khóa");
+                return;
+            }
+
+            // Hết hạn: xóa cờ khóa để trạng thái tài khoản nhất quán trong database.
+            await _db.SetBannedAsync(user.Id, banned: false);
         }
 
         UserId = user.Id;
@@ -284,6 +296,66 @@ public sealed class ClientSession
         await _hub.BroadcastAsync(room, Protocol.Build(Cmd.Msg, room.Name, Username!, DateTime.Now.ToString("HH:mm:ss"), text));
     }
 
+    /// <summary>
+    /// IMG|room|tên file|base64. Server kiểm tra phòng, mute, kích thước và loại ảnh (đọc vài byte đầu),
+    /// rồi phát cho cả phòng. Ảnh KHÔNG được lưu vào SQL Server nên không xuất hiện lại trong lịch sử.
+    /// </summary>
+    private async Task HandleImageAsync(string[] a)
+    {
+        if (a.Length < 3) { await SendErrorAsync(ErrorCodes.BadFormat, "Dùng: IMG|room|tên file|base64"); return; }
+        var room = _hub.GetRoom(a[0]);
+        if (room == null) { await SendErrorAsync(ErrorCodes.RoomNotFound, "Phòng không tồn tại"); return; }
+        if (!room.Members.ContainsKey(Username!)) { await SendErrorAsync(ErrorCodes.NotInRoom, "Bạn chưa ở trong phòng này"); return; }
+
+        if (MutedUntilUtc is { } until && until > DateTime.UtcNow)
+        {
+            await SendErrorAsync(ErrorCodes.Muted, "Bạn đang bị mute nên không gửi được ảnh");
+            return;
+        }
+
+        byte[] bytes;
+        try
+        {
+            bytes = Convert.FromBase64String(a[2]);
+        }
+        catch (FormatException)
+        {
+            await SendErrorAsync(ErrorCodes.BadFormat, "Dữ liệu ảnh không hợp lệ");
+            return;
+        }
+
+        if (bytes.Length == 0 || bytes.Length > Protocol.MaxImageBytes)
+        {
+            await SendErrorAsync(ErrorCodes.BadFormat, "Ảnh tối đa 1 MB");
+            return;
+        }
+        if (!LooksLikeImage(bytes))
+        {
+            await SendErrorAsync(ErrorCodes.BadFormat, "Chỉ nhận ảnh PNG, JPG, GIF hoặc BMP");
+            return;
+        }
+
+        Log.Info($"{Username} gửi ảnh {a[1]} ({bytes.Length / 1024} KB) vào {room.Name}");
+
+        // Lưu vào SQL Server để xem lại được trong lịch sử.
+        var fileName = a[1].Length > 100 ? a[1][..100] : a[1];
+        await _db.AddMessageAsync(room.Name, UserId, $"[Ảnh] {fileName}", bytes);
+
+        await _hub.BroadcastAsync(room,
+            Protocol.Build(Cmd.Img, room.Name, Username!, DateTime.Now.ToString("HH:mm:ss"), a[2]));
+    }
+
+    /// <summary>Nhận diện loại ảnh qua vài byte đầu (không tin vào đuôi file do client gửi).</summary>
+    private static bool LooksLikeImage(byte[] b)
+    {
+        if (b.Length < 4) return false;
+        var png = b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47;
+        var jpg = b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF;
+        var gif = b[0] == 0x47 && b[1] == 0x49 && b[2] == 0x46 && b[3] == 0x38;
+        var bmp = b[0] == 0x42 && b[1] == 0x4D;
+        return png || jpg || gif || bmp;
+    }
+
     private async Task HandleJoinAsync(string[] a)
     {
         if (a.Length < 1) { await SendErrorAsync(ErrorCodes.BadFormat, "Dùng: JOIN|room"); return; }
@@ -311,6 +383,9 @@ public sealed class ClientSession
         await SendLineAsync(ChatHub.BuildUsersLine(room));
     }
 
+    /// <summary>Số ảnh tối đa được gửi kèm nội dung khi client xin lịch sử.</summary>
+    private const int MaxHistoryImages = 10;
+
     private async Task HandleHistoryAsync(string[] a)
     {
         if (a.Length < 1) { await SendErrorAsync(ErrorCodes.BadFormat, "Dùng: HISTORY|room|n"); return; }
@@ -321,8 +396,26 @@ public sealed class ClientSession
         var count = 50;
         if (a.Length >= 2 && int.TryParse(a[1], out var n)) count = Math.Clamp(n, 1, 200);
 
-        foreach (var h in await _db.GetHistoryAsync(room.Name, count))
-            await SendAsync(Cmd.Hist, room.Name, h.SentAtLocal.ToString("dd/MM HH:mm:ss"), h.Username, h.Content);
+        var lines = await _db.GetHistoryAsync(room.Name, count);
+
+        // Chỉ gửi nội dung ảnh cho MaxHistoryImages ảnh mới nhất; ảnh cũ hơn hiện dòng chữ "[Ảnh] tên file".
+        // Làm vậy để mở phòng không phải tải hàng chục megabyte.
+        var imageIds = lines.Where(l => l.HasImage).Select(l => l.Id).TakeLast(MaxHistoryImages).ToHashSet();
+
+        foreach (var h in lines)
+        {
+            var time = h.SentAtLocal.ToString("dd/MM HH:mm:ss");
+            if (imageIds.Contains(h.Id))
+            {
+                var data = await _db.GetImageAsync(h.Id);
+                if (data != null)
+                {
+                    await SendAsync(Cmd.HistImg, room.Name, time, h.Username, Convert.ToBase64String(data));
+                    continue;
+                }
+            }
+            await SendAsync(Cmd.Hist, room.Name, time, h.Username, h.Content);
+        }
         await SendAsync(Cmd.HistEnd, room.Name);
     }
 
@@ -412,6 +505,7 @@ public sealed class ClientSession
         if (session == null) { await SendErrorAsync(ErrorCodes.UserNotFound, "Người này đang không online"); return; }
 
         var reason = a.Length >= 2 && a[1].Trim().Length > 0 ? a[1].Trim() : "Vi phạm nội quy";
+        await _db.WriteAuditLogAsync(UserId, Username!, "KICK", target.Id, target.Username, reason);
         Log.Info($"{Username} kick {target.Username}: {reason}");
         await _hub.AnnounceInRoomsOfAsync(session, $"{target.Username} bị {Username} đuổi khỏi server");
         await session.SendLineAsync(Protocol.Build(Cmd.Kicked, reason));
@@ -440,6 +534,11 @@ public sealed class ClientSession
 
         DateTime? until = mute ? DateTime.UtcNow.AddMinutes(minutes) : null;
         await _db.SetMutedUntilAsync(target.Id, until);
+        var auditDetails = mute
+            ? $"minutes={minutes}; untilUtc={until:O}"
+            : "Mute cleared";
+        await _db.WriteAuditLogAsync(UserId, Username!, mute ? "MUTE" : "UNMUTE",
+            target.Id, target.Username, auditDetails);
 
         var session = _hub.FindOnline(target.Username);
         if (session != null)
@@ -456,13 +555,52 @@ public sealed class ClientSession
     private async Task HandleBanAsync(string[] a, bool ban)
     {
         if (!await RequireRoleAsync(Role.Admin)) return;
-        if (a.Length < 1) { await SendErrorAsync(ErrorCodes.BadFormat, ban ? "Dùng: BAN|user" : "Dùng: UNBAN|user"); return; }
+        if (a.Length < 1 || (ban && a.Length > 2) || (!ban && a.Length != 1))
+        {
+            await SendErrorAsync(ErrorCodes.BadFormat,
+                ban ? "Dùng: BAN|user hoặc BAN|user|minutes" : "Dùng: UNBAN|user");
+            return;
+        }
+
+        int? banMinutes = null;
+        if (ban && a.Length == 2)
+        {
+            if (!int.TryParse(a[1], out var parsedMinutes) || parsedMinutes is < 1 or > 43200)
+            {
+                await SendErrorAsync(ErrorCodes.BadFormat, "Thời hạn ban phải từ 1 đến 43200 phút");
+                return;
+            }
+            banMinutes = parsedMinutes;
+        }
 
         var target = await GetManageableTargetAsync(a[0]);
         if (target == null) return;
 
-        await _db.SetBannedAsync(target.Id, ban);
-        Log.Info(ban ? $"{Username} ban {target.Username}" : $"{Username} unban {target.Username}");
+        string? auditDetails = null;
+        if (!ban)
+        {
+            await _db.SetBannedAsync(target.Id, banned: false);
+            auditDetails = "Ban cleared";
+        }
+        else if (banMinutes is int minutes)
+        {
+            var untilUtc = DateTime.UtcNow.AddMinutes(minutes);
+            await _db.SetBannedUntilAsync(target.Id, untilUtc);
+            auditDetails = $"minutes={minutes}; untilUtc={untilUtc:O}";
+        }
+        else
+        {
+            await _db.SetBannedAsync(target.Id, banned: true);
+            auditDetails = "Permanent ban";
+        }
+
+        await _db.WriteAuditLogAsync(UserId, Username!, ban ? "BAN" : "UNBAN",
+            target.Id, target.Username, auditDetails);
+        Log.Info(ban
+            ? banMinutes is int duration
+                ? $"{Username} ban {target.Username} {duration} phút"
+                : $"{Username} ban vĩnh viễn {target.Username}"
+            : $"{Username} unban {target.Username}");
 
         if (ban)
         {
@@ -486,11 +624,12 @@ public sealed class ClientSession
             return;
         }
 
-        var target = await _db.GetUserAsync(a[0].Trim());
-        if (target == null) { await SendErrorAsync(ErrorCodes.UserNotFound, "Không tìm thấy người dùng"); return; }
-        if (target.Id == UserId) { await SendErrorAsync(ErrorCodes.NoPermission, "Không thể tự đổi vai trò của mình"); return; }
+        var target = await GetManageableTargetAsync(a[0]);
+        if (target == null) return;
 
         await _db.SetRoleAsync(target.Id, newRole);
+        await _db.WriteAuditLogAsync(UserId, Username!, "SETROLE", target.Id, target.Username,
+            $"{target.Role.ToWire()} -> {newRole.ToWire()}");
         Log.Info($"{Username} đặt vai trò của {target.Username} thành {newRole.ToWire()}");
 
         var session = _hub.FindOnline(target.Username);

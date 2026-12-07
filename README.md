@@ -23,6 +23,23 @@ nên lần build đầu tiên trên Visual Studio có thể báo vài lỗi nh�
 
 Đổi mật khẩu admin trước khi demo: hiện chưa có lệnh đổi mật khẩu, nên NA có thể thêm lệnh `PASSWD` (xem mục "Việc tiếp theo").
 
+## Gửi ảnh và icon
+
+- **Gửi ảnh:** bấm nút hình ảnh bên trái ô nhập tin, chọn file PNG/JPG/GIF/BMP. Ảnh lớn hơn khoảng 700 KB được
+  tự thu nhỏ (cạnh dài tối đa 1280 px) và nén JPEG; giới hạn cuối cùng là 1 MB. Ảnh hiện trong bong bóng chat của cả phòng.
+- **Giao thức:** client gửi `IMG|room|tên file|base64`, server phát `IMG|room|user|giờ|base64`
+  (server kiểm tra phòng, mute, kích thước và loại ảnh qua vài byte đầu).
+- **Lưu và xem lại:** ảnh được lưu vào cột `image` (VARBINARY) của bảng `messages`. Database đã có sẵn thì chạy
+  `schema_update_images.sql` một lần để thêm cột (database mới tạo từ `schema.sql` đã có cột này).
+  Khi vào lại phòng, **10 ảnh mới nhất** trong 50 tin gần nhất được hiện lại; ảnh cũ hơn hiện dòng chữ `[Ảnh] tên file`
+  (để mở phòng không phải tải quá nhiều dữ liệu). Con số 10 là `MaxHistoryImages` trong `ClientSession.cs`.
+  Ảnh gửi trước khi cập nhật bản này chưa được lưu nên không xem lại được.
+- **Emoji:** nút mặt cười cạnh nút ảnh mở bảng 40 emoji, bấm để chèn vào ô nhập (hiển thị bằng font Segoe UI Emoji,
+  trong WPF thường là 1 màu). Sửa danh sách ở `EmojiList` trong `MainWindow.xaml.cs`.
+- **Icon:** bộ icon vector nằm trong `ChatClient.Wpf/Icons.xaml`, màu mặc định đen xám, đổi bằng thuộc tính Stroke của Path. Thêm icon mới:
+  `<Viewbox Width="18" Height="18"><Path Style="{StaticResource Icon}" Data="{StaticResource IconSend}"/></Viewbox>`.
+  Logo ứng dụng là `ChatClient.Wpf/app.ico`.
+
 ## Demo nhiều máy trong LAN
 
 - Máy chạy server: mở cổng 5000 trên Windows Firewall (Inbound rule, TCP 5000) và xem IP bằng `ipconfig`.

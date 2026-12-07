@@ -16,7 +16,8 @@ public partial class MainWindow : Window
 {
     private readonly ChatConnection _conn;
     private readonly string _me;
-    private readonly Role _role;
+    private Role _role;                 // đổi được: admin có thể nâng/hạ quyền khi đang online
+    private ContextMenu? _userMenu;     // giữ lại menu chuột phải để bật/tắt theo vai trò
 
     private readonly ObservableCollection<ChatLine> _messages = new();
     private readonly ObservableCollection<UserItem> _users = new();
@@ -34,13 +35,15 @@ public partial class MainWindow : Window
         _conn = conn;
         _me = username;
         _role = role;
+        CurrentUserText.Text = _me;
+        _userMenu = UserList.ContextMenu;
 
-        Title = $"Chat Room - {_me} ({_role.ToWire()})";
         MessageList.ItemsSource = _messages;
         UserList.ItemsSource = _users;
         RoomList.ItemsSource = _rooms;
         UpdateHeader();
         ApplyRolePermissions();
+        BuildEmojiPicker();
 
         // Đăng ký nhận tin NGAY trong constructor (xem ghi chú ở LoginWindow.OpenMainWindow).
         _conn.MessageReceived += OnMessage;
@@ -57,14 +60,13 @@ public partial class MainWindow : Window
         var isMod = _role >= Role.Moderator;
         var isAdmin = _role >= Role.Admin;
 
+        Title = $"Chat Room - {_me} ({_role.ToWire()})";
+
         CreateRoomButton.Visibility = isAdmin ? Visibility.Visible : Visibility.Collapsed;
         DeleteRoomButton.Visibility = isAdmin ? Visibility.Visible : Visibility.Collapsed;
 
-        if (!isMod)
-        {
-            UserList.ContextMenu = null;
-            return;
-        }
+        // User thường: không có menu. Moderator trở lên: có menu (gán lại nếu trước đó bị tắt).
+        UserList.ContextMenu = isMod ? _userMenu : null;
 
         var adminOnly = isAdmin ? Visibility.Visible : Visibility.Collapsed;
         AdminSeparator.Visibility = adminOnly;
@@ -94,6 +96,39 @@ public partial class MainWindow : Window
                 // MSG|room|user|giờ|text
                 if (IsCurrent(a[0]))
                     AddLine(new ChatLine(IsMe(a[1]) ? LineKind.Mine : LineKind.Other, a[3], a[1], a[2]));
+                break;
+
+            case Cmd.Img when a.Length >= 4:
+                // IMG|room|user|giờ|base64
+                if (IsCurrent(a[0]))
+                {
+                    try
+                    {
+                        var image = ImageHelper.Decode(a[3]);
+                        AddLine(new ChatLine(IsMe(a[1]) ? LineKind.Mine : LineKind.Other, image, a[1], a[2]));
+                    }
+                    catch (Exception)
+                    {
+                        AddLine(new ChatLine(LineKind.Error, $"Không hiển thị được ảnh của {a[1]}"));
+                    }
+                }
+                break;
+
+            case Cmd.HistImg when a.Length >= 4:
+                // HISTIMG|room|giờ|user|base64 (một ảnh trong lịch sử)
+                if (IsCurrent(a[0]))
+                {
+                    _historyCount++;
+                    try
+                    {
+                        var image = ImageHelper.Decode(a[3]);
+                        AddLine(new ChatLine(IsMe(a[2]) ? LineKind.Mine : LineKind.Other, image, a[2], a[1]));
+                    }
+                    catch (Exception)
+                    {
+                        AddLine(new ChatLine(LineKind.Error, $"Không hiển thị được ảnh của {a[2]}"));
+                    }
+                }
                 break;
 
             case Cmd.Hist when a.Length >= 4:
@@ -192,6 +227,13 @@ public partial class MainWindow : Window
             var parts = item.Split(':');
             RoleExtensions.TryParseRole(parts.Length > 1 ? parts[1] : "user", out var role);
             _users.Add(new UserItem(parts[0], role));
+
+            // Vai trò của chính mình đổi (bị nâng/hạ quyền khi đang online): cập nhật menu ngay.
+            if (IsMe(parts[0]) && role != _role)
+            {
+                _role = role;
+                ApplyRolePermissions();
+            }
         }
         UpdateHeader();
     }
@@ -260,6 +302,89 @@ public partial class MainWindow : Window
         InputBox.Clear();
         await SendSafeAsync(Cmd.Msg, _currentRoom, text);
         // Không tự hiện tin của mình: server phát lại cho cả phòng (kể cả người gửi).
+    }
+
+    // ---------- Emoji ----------
+
+    private static readonly string[] EmojiList =
+    {
+        "😀", "😁", "😂", "🤣", "😊", "😍", "😘", "😎",
+        "🤔", "😅", "😉", "😴", "🥳", "😢", "😭", "😡",
+        "👍", "👎", "👏", "🙏", "💪", "👀", "🙌", "🤝",
+        "❤️", "💔", "⭐", "✨", "🔥", "💯", "🎉", "🎂",
+        "✅", "❌", "⚠️", "❓", "☕", "🍕", "🎵", "💻"
+    };
+
+    /// <summary>Tạo các nút emoji trong bảng chọn (gọi một lần khi mở cửa sổ).</summary>
+    private void BuildEmojiPicker()
+    {
+        foreach (var emoji in EmojiList)
+        {
+            var button = new Button
+            {
+                Content = emoji,
+                Tag = emoji,
+                FontFamily = new FontFamily("Segoe UI Emoji"),
+                FontSize = 20,
+                Width = 40,
+                Height = 40,
+                Padding = new Thickness(0),
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                Cursor = Cursors.Hand,
+                Focusable = false
+            };
+            button.Click += EmojiItem_Click;
+            EmojiGrid.Children.Add(button);
+        }
+    }
+
+    private void EmojiButton_Click(object sender, RoutedEventArgs e)
+    {
+        EmojiPopup.IsOpen = true;
+    }
+
+    /// <summary>Chèn emoji vào ô nhập tại vị trí con trỏ (hoặc thay đoạn đang bôi đen).</summary>
+    private void EmojiItem_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: string emoji }) return;
+
+        var start = InputBox.SelectionStart;
+        InputBox.Text = InputBox.Text.Remove(start, InputBox.SelectionLength).Insert(start, emoji);
+        InputBox.CaretIndex = start + emoji.Length;
+
+        EmojiPopup.IsOpen = false;
+        InputBox.Focus();
+    }
+
+    private async void AttachButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_currentRoom == null) return;
+
+        var dialog = new Microsoft.Win32.OpenFileDialog
+        {
+            Title = "Chọn ảnh để gửi",
+            Filter = "Ảnh (*.png;*.jpg;*.jpeg;*.gif;*.bmp)|*.png;*.jpg;*.jpeg;*.gif;*.bmp"
+        };
+        if (dialog.ShowDialog(this) != true) return;
+
+        var room = _currentRoom;
+        var path = dialog.FileName;
+        AttachButton.IsEnabled = false; // tránh bấm liên tục trong lúc đang xử lý ảnh
+        try
+        {
+            // Đọc và thu nhỏ ảnh trên luồng nền để giao diện không bị đơ.
+            var bytes = await Task.Run(() => ImageHelper.PrepareForSend(path));
+            await SendSafeAsync(Cmd.Img, room, System.IO.Path.GetFileName(path), Convert.ToBase64String(bytes));
+        }
+        catch (Exception ex)
+        {
+            AddLine(new ChatLine(LineKind.Error, ex.Message));
+        }
+        finally
+        {
+            AttachButton.IsEnabled = true;
+        }
     }
 
     private async void LogoutButton_Click(object sender, RoutedEventArgs e)

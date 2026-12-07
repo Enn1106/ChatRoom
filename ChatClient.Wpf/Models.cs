@@ -56,8 +56,23 @@ public sealed class ChatLine
             _ => Palette.Ink
         };
         FontSizeValue = kind is LineKind.System or LineKind.Error ? 12 : 14;
+        Image = null;
+        TextVisibility = Visibility.Visible;
+        ImageVisibility = Visibility.Collapsed;
     }
 
+    /// <summary>Dòng chứa một bức ảnh thay cho chữ.</summary>
+    public ChatLine(LineKind kind, ImageSource image, string sender, string time)
+        : this(kind, "", sender, time)
+    {
+        Image = image;
+        TextVisibility = Visibility.Collapsed;
+        ImageVisibility = Visibility.Visible;
+    }
+
+    public ImageSource? Image { get; }
+    public Visibility TextVisibility { get; private set; }
+    public Visibility ImageVisibility { get; private set; }
     public string Text { get; }
     public string Header { get; }
     public Visibility HeaderVisibility { get; }

@@ -35,6 +35,13 @@ public static class Cmd
     public const string Left = "LEFT";
     public const string Notice = "NOTICE";
     public const string Kicked = "KICKED";
+
+    // Gửi ảnh. Client gửi:  IMG|room|tên file|base64
+    //          Server phát: IMG|room|user|giờ|base64
+    public const string Img = "IMG";
+
+    // Một ảnh trong lịch sử: HISTIMG|room|giờ|user|base64 (thay cho HIST khi tin đó là ảnh)
+    public const string HistImg = "HISTIMG";
 }
 
 /// <summary>Mã lỗi trong thông điệp ERR|mã|mô tả.</summary>
@@ -65,6 +72,15 @@ public static class Protocol
 
     /// <summary>Độ dài tối đa của một dòng; server bỏ qua dòng dài hơn.</summary>
     public const int MaxLineLength = 4096;
+
+    /// <summary>Kích thước tối đa của một ảnh (byte, trước khi mã hóa base64): 1 MB.</summary>
+    public const int MaxImageBytes = 1_000_000;
+
+    /// <summary>
+    /// Độ dài tối đa của dòng lệnh IMG. Base64 làm dữ liệu phình ra khoảng 4/3,
+    /// cộng thêm phần tên phòng và tên file.
+    /// </summary>
+    public const int MaxImageLineLength = MaxImageBytes / 3 * 4 + 1024;
 
     public static string Escape(string text)
     {

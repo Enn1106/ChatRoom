@@ -1,0 +1,15 @@
+HUONG DAN DANG KY TAI KHOAN
+
+1. Chay ChatServer truoc.
+2. Mo ChatClient.Wpf.
+3. O man hinh dang nhap, bam "Tao tai khoan".
+4. Man hinh chuyen sang che do dang ky va hien them o "Xac nhan mat khau".
+5. Nhap ten dang nhap (3-32 ky tu, chu/so/gach duoi), mat khau (toi thieu 4 ky tu),
+   nhap lai mat khau va bam "Dang ky ngay".
+6. Dang ky thanh cong, ung dung tu quay ve man hinh dang nhap.
+7. Dang nhap bang tai khoan vua tao.
+
+Luu y:
+- Xac nhan mat khau duoc kiem tra tren Client, khong gui len Server.
+- Lenh REGISTER va LOGIN giu nguyen giao thuc Server hien tai.
+- Khong can dang nhap truoc de dang ky.

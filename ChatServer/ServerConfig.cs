@@ -28,7 +28,14 @@ public sealed class ServerConfig
 
     public const string DefaultRoom = "General";
     public const string DefaultAdminUser = "admin";
-    public const string DefaultAdminPassword = "admin123";
+    public static string DefaultAdminPassword
+    {
+        get
+        {
+            var value = Environment.GetEnvironmentVariable("CHAT_ADMIN_PASSWORD");
+            return string.IsNullOrWhiteSpace(value) ? "admin123" : value;
+        }
+    }
 
     public static ServerConfig Load()
     {
