@@ -27,6 +27,16 @@ public sealed class ChatHub
     private readonly ConcurrentDictionary<string, Room> _rooms = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<ClientSession, byte> _connections = new();
 
+    private readonly ConcurrentDictionary<string, LoginFailureState> _loginFailures =
+        new(StringComparer.OrdinalIgnoreCase);
+    
+    private sealed class LoginFailureState
+    {
+        public readonly object Sync = new();
+        public long WindowStartTicks = Environment.TickCount64;
+        public long BlockedUntilTicks;
+        public int Attempts;
+    }
     public ChatHub(ServerConfig config, Database db)
     {
         Config = config;
@@ -35,6 +45,80 @@ public sealed class ChatHub
 
     public ServerConfig Config { get; }
     public Database Db { get; }
+
+    public int GetLoginBlockSeconds(string username)
+    {
+        var key = username.Trim();
+        var state = _loginFailures.GetOrAdd(key, _ => new LoginFailureState());
+
+        lock (state.Sync)
+        {
+            var now = Environment.TickCount64;
+
+            if (state.BlockedUntilTicks > now)
+            {
+                return (int)Math.Ceiling(
+                    (state.BlockedUntilTicks - now) / 1000.0);
+            }
+
+            if (state.BlockedUntilTicks != 0)
+            {
+                state.BlockedUntilTicks = 0;
+                state.Attempts = 0;
+                state.WindowStartTicks = now;
+            }
+
+            if (now - state.WindowStartTicks >= 60_000)
+            {
+                state.Attempts = 0;
+                state.WindowStartTicks = now;
+            }
+
+            return 0;
+        }
+    }
+
+    public bool RecordFailedLogin(string username)
+    {
+        var key = username.Trim();
+        var state = _loginFailures.GetOrAdd(key, _ => new LoginFailureState());
+
+        lock (state.Sync)
+        {
+            var now = Environment.TickCount64;
+
+            if (now - state.WindowStartTicks >= 60_000)
+            {
+                state.Attempts = 0;
+                state.WindowStartTicks = now;
+            }
+
+            state.Attempts++;
+
+            if (state.Attempts >= 5)
+            {
+                state.BlockedUntilTicks = now + 60_000;
+                return true;
+            }
+
+            return false;
+        }
+    }
+
+    public void ResetFailedLogin(string username)
+    {
+        var key = username.Trim();
+
+        if (!_loginFailures.TryGetValue(key, out var state))
+            return;
+
+        lock (state.Sync)
+        {
+            state.Attempts = 0;
+            state.WindowStartTicks = Environment.TickCount64;
+            state.BlockedUntilTicks = 0;
+        }
+    }
 
     // ---------- Vòng đời ----------
 

@@ -50,6 +50,7 @@ public static class ErrorCodes
     public const int Banned = 105;
     public const int NoPermission = 200;
     public const int Muted = 201;
+    public const int RateLimited = 202;
     public const int RoomNotFound = 300;
     public const int RoomExists = 301;
     public const int NotInRoom = 302;

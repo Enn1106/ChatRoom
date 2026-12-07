@@ -19,6 +19,7 @@ public sealed class ClientSession
     private readonly SemaphoreSlim _sendLock = new(1, 1);
     private readonly string _endPoint;
     private long _lastSeenTicks = Environment.TickCount64;
+    private readonly Queue<long> _messageSentAt = new();
     private int _closed;
 
     public ClientSession(ChatHub hub, TcpClient tcp)
@@ -229,13 +230,39 @@ public sealed class ClientSession
     {
         if (a.Length < 2) { await SendErrorAsync(ErrorCodes.BadFormat, "Dùng: LOGIN|user|pass"); return; }
 
-        var user = await _db.GetUserAsync(a[0].Trim());
+        var username = a[0].Trim();
+        var blockedSeconds = _hub.GetLoginBlockSeconds(username);
+
+        if (blockedSeconds > 0)
+        {
+            await SendErrorAsync(
+                ErrorCodes.RateLimited,
+                $"Thử đăng nhập lại sau {blockedSeconds} giây");
+            return;
+        }
+
+        var user = await _db.GetUserAsync(username);
         var pass = a[1];
         if (user == null || !await Task.Run(() => BCrypt.Net.BCrypt.Verify(pass, user.PasswordHash)))
         {
-            await SendErrorAsync(ErrorCodes.BadCredentials, "Sai tên đăng nhập hoặc mật khẩu");
+            var isNowBlocked = _hub.RecordFailedLogin(username);
+
+            if (isNowBlocked)
+            {
+                await SendErrorAsync(
+                    ErrorCodes.RateLimited,
+                    "Đăng nhập sai 5 lần. Hãy đợi 60 giây rồi thử lại");
+            }
+            else
+            {
+                await SendErrorAsync(
+                    ErrorCodes.BadCredentials,
+                    "Sai tên đăng nhập hoặc mật khẩu");
+            }
+
             return;
         }
+        _hub.ResetFailedLogin(username);
         if (user.IsBanned)
         {
             await SendErrorAsync(ErrorCodes.Banned, "Tài khoản đã bị khóa");
@@ -320,7 +347,25 @@ public sealed class ClientSession
     }
 
     // --- Chat, phòng ---
+    private bool IsMessageRateLimited()
+    {
+        var now = Environment.TickCount64;
 
+        // Bỏ thời điểm gửi đã quá 10 giây.
+        while (_messageSentAt.Count > 0 &&
+               now - _messageSentAt.Peek() >= 10_000)
+        {
+            _messageSentAt.Dequeue();
+        }
+
+        // Đã đủ 5 tin trong 10 giây thì chặn tin tiếp theo.
+        if (_messageSentAt.Count >= 5)
+            return true;
+
+        // Ghi nhận thời điểm của tin được chấp nhận.
+        _messageSentAt.Enqueue(now);
+        return false;
+    }
     private async Task HandleMessageAsync(string[] a)
     {
         if (a.Length < 2) { await SendErrorAsync(ErrorCodes.BadFormat, "Dùng: MSG|room|text"); return; }
@@ -338,6 +383,13 @@ public sealed class ClientSession
         var text = a[1].Trim();
         if (text.Length == 0) return;
         if (text.Length > 1000) { await SendErrorAsync(ErrorCodes.BadFormat, "Tin nhắn tối đa 1000 ký tự"); return; }
+        if (IsMessageRateLimited())
+        {
+            await SendErrorAsync(
+                ErrorCodes.RateLimited,
+                "Bạn gửi tin quá nhanh. Tối đa 5 tin trong 10 giây.");
+            return;
+        }
 
         await _db.AddMessageAsync(room.Name, UserId, text);
         await _hub.BroadcastAsync(room, Protocol.Build(Cmd.Msg, room.Name, Username!, DateTime.Now.ToString("HH:mm:ss"), text));
